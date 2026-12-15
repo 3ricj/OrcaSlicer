@@ -6335,7 +6335,7 @@ LayerResult GCode::process_layer(
     // emitter needs the same values for the margin and the dry move.
     Fiber::TailReleaseParams fs_trp;
     bool fs_trp_ok = false;
-    bool fs_want_release = false;    size_t fs_emit_failed = 0;
+    bool fs_want_release = false;    std::vector<char> fs_strand_emitted;
     // Reservation mutates the sliced collections for this export only. Restore
     // afterwards so a second export of the same slice does not double-cut plastic.
     struct FiberReserveGuard {
@@ -7950,7 +7950,46 @@ LayerResult GCode::process_layer(
             // fibre -> plastic preheat clock runs over, and the Z it deposited at.
             std::string fs_last_window;
             double      fs_last_window_z = std::nan("");
-            for (const Fiber::FiberStrand& strand_in : fs_slres.strands) {
+            // Multi-instance fibre fan-out: in parallel mode every instance of the
+            // fibre object is exported from this single slice pass, and the plastic
+            // reserve above subtracts the lane band from the model-space geometry,
+            // which ALL instances share. Emitting the strand set only at the first
+            // instance therefore left every sibling with reserve holes and no fibre
+            // in them. Emit the strand set once per instance, translated by that
+            // instance's bed shift, inside the same tool-change window (several
+            // strands per window are already the norm, so the protocol is unchanged).
+            // Sequential mode processes one instance per pass (single_object_instance_idx
+            // set) and needs no fan-out.
+            std::vector<Vec2d> fs_emit_deltas;
+            fs_emit_deltas.emplace_back(0.0, 0.0);
+            if (single_object_instance_idx == size_t(-1)) {
+                const PrintInstances& fs_all_insts = object_layer->object()->instances();
+                const Vec2d fs_ref_shift = fs_all_insts.empty() ? Vec2d(0.0, 0.0) :
+                    unscale(fs_all_insts[0].shift);
+                for (const PrintInstance& inst : fs_all_insts) {
+                    const Vec2d fs_d = unscale(inst.shift) - fs_ref_shift;
+                    if (std::hypot(fs_d.x(), fs_d.y()) > 1e-6)
+                        fs_emit_deltas.push_back(fs_d);
+                }
+            }
+            // Per-strand success for the enforcement count: with the fan-out a strand
+            // can fail on one instance copy and succeed on another; enforcement asks
+            // how many planned strands were deposited at all.
+            fs_strand_emitted.assign(fs_slres.strands.size(), 0);
+            for (const Vec2d& fs_delta : fs_emit_deltas)
+            for (size_t fs_si = 0; fs_si < fs_slres.strands.size(); ++fs_si) {
+                const Fiber::FiberStrand& strand_in0 = fs_slres.strands[fs_si];
+                // Translated copy of the strand for this instance. The emitter prints
+                // the finalized body_pts / tail_pts lists (pts only drives the seam
+                // travel and the closedness test), so every coordinate list must move.
+                // Translation leaves every segment length - and therefore every
+                // finalized feed - unchanged.
+                Fiber::FiberStrand strand_in = strand_in0;
+                if (std::hypot(fs_delta.x(), fs_delta.y()) > 1e-6) {
+                    for (Fiber::FiberPoint& p : strand_in.pts)      { p.x += fs_delta.x(); p.y += fs_delta.y(); }
+                    for (Fiber::FiberPoint& p : strand_in.body_pts) { p.x += fs_delta.x(); p.y += fs_delta.y(); }
+                    for (Fiber::FiberPoint& p : strand_in.tail_pts) { p.x += fs_delta.x(); p.y += fs_delta.y(); }
+                }
                 // Margin, as a re-finalized copy. On failure the original stands.
                 Fiber::FiberStrand fs_shifted;
                 std::string fs_m_err;
@@ -7997,8 +8036,7 @@ LayerResult GCode::process_layer(
                     fs_last_window = fs_gcode;
                     fs_last_window_z = strand.z;
                     marker_done = true;
-                } else {
-                    ++fs_emit_failed;
+                    fs_strand_emitted[fs_si] = 1;
                 }            }
             if (!fs_release_detail.empty())
                 BOOST_LOG_TRIVIAL(warning)
@@ -8092,8 +8130,9 @@ LayerResult GCode::process_layer(
         // faults and does trip enforcement. Policy lives in Fiber::fiber_enforce_violation
         // (unit-tested); support-only / bridge layers carry no rings and never trip it.
         if (m_config.fs_fiber_enforce.value) {
+            const size_t fs_emitted = static_cast<size_t>(std::count(fs_strand_emitted.begin(), fs_strand_emitted.end(), static_cast<char>(1)));
             const std::string fs_violation = Fiber::fiber_enforce_violation(fs_slp.layer_id, fs_slres.viable_rings,
-                fs_slres.strands.size() - fs_emit_failed, fs_slres.rejected_other + fs_emit_failed);
+                fs_emitted, fs_slres.rejected_other + (fs_slres.strands.size() - fs_emitted));
             if (!fs_violation.empty())
                 throw Slic3r::SlicingError(Slic3r::format(_(L("Continuous fiber enforcement failed: %1%. Disable Enforce continuous fiber to print this model without guaranteed fiber coverage.")), fs_violation));
         }
