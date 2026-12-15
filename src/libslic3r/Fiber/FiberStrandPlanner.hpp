@@ -127,9 +127,10 @@ struct StrandLayerParams
     // tight_turns.
     double min_turn_radius_mm = 0.0;
     // What to do at a corner tighter than min_turn_radius_mm. keep (default)
-    // deposits the strand as planned, which is byte-identical to the limit
-    // being off; split cuts the strand at the offending joint and lays each
-    // piece separately.
+    // deposits the strand as planned; it is byte-identical to the limit being
+    // off only while the limit is zero, because with a positive limit the
+    // corners are rounded by a fillet first; split cuts the strand at the
+    // offending joint and lays each piece separately.
     FiberTightTurnPolicy tight_turn_policy = FiberTightTurnPolicy::fttKeep;
     // Where the seam of a closed loop sits. aligned (default) is the canonical
     // start vertex and is byte-identical to the legacy behavior; the other two
