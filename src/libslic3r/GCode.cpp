@@ -6342,8 +6342,14 @@ LayerResult GCode::process_layer(
         std::vector<std::pair<ExtrusionEntityCollection *, ExtrusionEntityCollection>> saved;
         void keep(ExtrusionEntityCollection &c) { saved.emplace_back(&c, c); }
         ~FiberReserveGuard() {
-            for (auto &p : saved)
+            for (auto &p : saved) {
+                // The move-assignment steals the saved vector without freeing what
+                // the destination currently holds. The reserved collections own raw
+                // entity pointers, so every entity they hold at restore time leaks
+                // unless cleared first.
+                p.first->clear();
                 *p.first = std::move(p.second);
+            }
         }
     };
     FiberReserveGuard fs_reserve_guard;
